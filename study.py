@@ -25,6 +25,7 @@ import typecheck
 
 REVISION = "7bb7ab5edb9c"  # last AIDev revision that ships the human PR table
 DATA, WORK, RESULTS = Path("data"), Path("work"), Path("results")
+AUTOMATED_TITLE = ": run up-to-date pipeline ["
 CAP = 3  # type checks per repo and group, set from the pilot so a full run takes about an hour
 SHALLOW_SINCE = "2024-09-01"  # a few months before the oldest PR in the data
 
@@ -41,7 +42,10 @@ def load_table(name):
 
 
 def candidates():
-    """Merged PRs from Python repos that have at least one agent and one human PR."""
+    """Merged PRs from Python repos that have at least one agent and one human PR.
+
+    Scheduled connector updates by one repo's script are labelled Human in AIDev; they are dropped.
+    """
     repos = load_table("all_repository")
     python = set(repos[repos.language == "Python"].url)
     frames = []
@@ -49,6 +53,7 @@ def candidates():
         df = load_table(name)
         df = df[df.repo_url.isin(python) & df.merged_at.notna()]
         df = df[~df.user.fillna("").str.endswith("[bot]") | (name == "pull_request")]
+        df = df[~df.title.fillna("").str.contains(AUTOMATED_TITLE, regex=False)]
         frames.append(df[["repo_url", "number", "agent", "merged_at"]])
     agent, human = frames
     both = set(agent.repo_url) & set(human.repo_url)

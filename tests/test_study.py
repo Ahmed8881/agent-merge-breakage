@@ -119,6 +119,13 @@ def test_within_repo_difference_ignores_differences_between_repos():
     assert report.within_repo_difference(report.repo_counts(frame, "broken")) == 0
 
 
+def test_pooled_interval_is_wide_when_one_repo_holds_the_events():
+    # 40 of 94 against 20 of 100 looks clear, but every agent event sits in one of ten repos.
+    counts = [(40, 40, 2, 10)] + [(0, 6, 2, 10)] * 9
+    low, high = report.pooled_bootstrap(counts, draws=1000)[2]
+    assert low < 0 < high
+
+
 def test_targets_are_files_that_see_changes_from_both_sides():
     sources = {"pkg/a.py": {b""}, "pkg/b.py": {b"from .a import f\n"}, "lib.py": {b""},
                "both.py": {b"import lib\nfrom pkg.b import f\n"}, "one.py": {b"import lib\n"}}
