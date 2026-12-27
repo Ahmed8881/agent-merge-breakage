@@ -9,6 +9,7 @@ import sys
 import venv
 import warnings
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 import gitops
@@ -25,6 +26,7 @@ def module_name(path):
     return parts[:-1] if parts[-1] == "__init__" else parts
 
 
+@lru_cache(maxsize=200_000)
 def imported_names(path, source):
     """Dotted names a file imports, with relative imports resolved against its path."""
     try:
@@ -37,7 +39,9 @@ def imported_names(path, source):
     names = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            names.update(a.name for a in node.names)
+            for a in node.names:  # "import a.b.c" also loads a and a.b
+                parts = a.name.split(".")
+                names.update(".".join(parts[:i + 1]) for i in range(len(parts)))
         elif isinstance(node, ast.ImportFrom):
             prefix = package[: len(package) - node.level + 1] if node.level else []
             module = ".".join(prefix + ([node.module] if node.module else []))
@@ -46,17 +50,42 @@ def imported_names(path, source):
     return names
 
 
-def pick_targets(changed, sources):
-    """Changed files plus their direct importers. Returns (sorted paths, truncated)."""
-    wanted = set()
-    for path in changed:
-        parts = module_name(path)
-        # "src/pkg/mod.py" can be imported as "src.pkg.mod" or "pkg.mod".
-        wanted.update(".".join(parts[i:]) for i in range(max(len(parts) - 1, 1)))
-    wanted.discard("")
-    importers = {p for p, src in sources.items()
-                 if p not in changed and imported_names(p, src) & wanted}
-    targets = sorted(changed) + sorted(importers)
+def import_names_of(path):
+    """Names a file can be imported by: "src/pkg/mod.py" is "src.pkg.mod", "pkg.mod" or "mod"."""
+    parts = module_name(path)
+    return {".".join(parts[i:]) for i in range(len(parts))} - {""}
+
+
+def pick_targets(ours, theirs, sources):
+    """Files where a merge-only error can show up. Returns (paths, truncated).
+
+    Such a file sees changes from both sides, in itself or through its imports. If it
+    sees only one side, its errors are the ones that side already has. Files that are
+    neither changed nor import a changed file directly are left out to bound the cost.
+    """
+    by_name = {}
+    for path in sources:
+        for name in import_names_of(path):
+            by_name.setdefault(name, set()).add(path)
+    importers = {}
+    for path, versions in sources.items():
+        for name in set().union(*(imported_names(path, v) for v in versions)):
+            for target in by_name.get(name, ()):
+                importers.setdefault(target, set()).add(path)
+
+    def sees(changed):
+        reached, queue = set(changed), list(changed)
+        while queue:
+            for path in importers.get(queue.pop(), ()):
+                if path not in reached:
+                    reached.add(path)
+                    queue.append(path)
+        return reached
+
+    changed = ours | theirs
+    near = changed.union(*(importers.get(path, set()) for path in changed))
+    both = sees(ours) & sees(theirs) & near
+    targets = sorted(both & changed) + sorted(both - changed)
     return targets[:MAX_TARGETS], len(targets) > MAX_TARGETS
 
 
@@ -140,20 +169,21 @@ def new_errors(base, head, fork, merged):
     return {k: n for k, n in excess(base, head, fork, merged).items() if k[1:] in overall}
 
 
-def check_merge(repo, trees, changed, work):
+def check_merge(repo, trees, ours, theirs, work):
     """trees maps base, head, merged and fork to tree or commit ids. Returns (new errors, info)."""
     listings = {name: gitops.python_files(repo, tree) for name, tree in trees.items()}
     oids = {oid for files, _ in listings.values() for oid in files.values()}
     gitops.prefetch(repo, oids)
     blobs = gitops.read_blobs(repo, oids)
 
-    merged_files = listings["merged"][0]
-    all_paths = {}
+    sources = {}
     for files, _ in listings.values():
-        all_paths.update(files)
-    all_paths.update(merged_files)
-    targets, truncated = pick_targets(changed & all_paths.keys(),
-                                      {p: blobs[o] for p, o in all_paths.items()})
+        for path, oid in files.items():
+            sources.setdefault(path, set()).add(blobs[oid])
+    targets, truncated = pick_targets(ours & sources.keys(), theirs & sources.keys(), sources)
+    info = {"targets": len(targets), "truncated": truncated}
+    if not targets:
+        return {}, info
 
     env_dir = empty_env(work)
     root = Path(work) / "t" / Path(repo).name
@@ -174,5 +204,4 @@ def check_merge(repo, trees, changed, work):
         extra = sorted(roots | {f"{r}/src" for r in roots})
         present = [t for t in targets if t in files]
         results[name] = run_pyright(root, present, extra, env_dir) if present else Counter()
-    info = {"targets": len(targets), "truncated": truncated}
     return new_errors(*(results[n] for n in ("base", "head", "fork", "merged"))), info

@@ -165,7 +165,7 @@ def analyze_pr(path, row):
     if conflicted or not (ours and theirs):
         return result, {}
     new, info = typecheck.check_merge(
-        path, {"base": base, "head": head, "merged": tree, "fork": fork}, ours | theirs, WORK)
+        path, {"base": base, "head": head, "merged": tree, "fork": fork}, ours, theirs, WORK)
     result.update(checked=True, new_errors=sum(new.values()),
                   new_hard_errors=sum(n for (_, rule, _), n in new.items() if rule in typecheck.HARD_RULES),
                   pr_lines=gitops.python_lines(path, fork, head),
@@ -203,6 +203,7 @@ def analyze(workers, limit_repos):
         names = sorted(groups)
         groups = {n: groups[n] for n in names[:: max(len(names) // limit_repos, 1)][:limit_repos]}
     print(f"{sum(map(len, groups.values()))} PRs in {len(groups)} repos", flush=True)
+    remove(WORK / "t")  # an interrupted run can leave a half-written checkout
     start, done = time.time(), []
     with ThreadPoolExecutor(workers) as pool:  # one repo at a time per worker: they share a checkout
         jobs = {pool.submit(lambda rows: [analyze_one(r) for r in rows], rows): repo

@@ -115,7 +115,9 @@ def test_within_repo_difference_ignores_differences_between_repos():
     assert report.within_repo_difference(report.repo_counts(frame, "broken")) == 0
 
 
-def test_targets_include_direct_importers():
-    sources = {"pkg/a.py": b"", "pkg/b.py": b"from .a import f\n", "c.py": b"import os\n"}
-    targets, truncated = typecheck.pick_targets({"pkg/a.py"}, sources)
-    assert targets == ["pkg/a.py", "pkg/b.py"] and not truncated
+def test_targets_are_files_that_see_changes_from_both_sides():
+    sources = {"pkg/a.py": {b""}, "pkg/b.py": {b"from .a import f\n"}, "lib.py": {b""},
+               "both.py": {b"import lib\nfrom pkg.b import f\n"}, "one.py": {b"import lib\n"}}
+    # both.py reaches pkg/a.py through pkg/b.py; nothing else sees both changes.
+    assert typecheck.pick_targets({"pkg/a.py"}, {"lib.py"}, sources) == (["both.py"], False)
+    assert typecheck.pick_targets({"pkg/a.py"}, {"pkg/b.py"}, sources) == (["pkg/b.py", "both.py"], False)
