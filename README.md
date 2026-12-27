@@ -4,7 +4,7 @@ Two changes can merge without a textual conflict and still not work together. On
 
 ## Answer
 
-I found no such break in either group, so this data shows no difference. It cannot rule out a small one.
+No such break turned up in either group, so this data shows no difference. It cannot rule out a small one.
 
 | | agent PRs | human PRs |
 |---|---|---|
@@ -42,7 +42,7 @@ python report.py
 python -m pytest
 ```
 
-On a busy 12-thread laptop with under 2 GB of free memory, `analyze` took 75 minutes in two runs with 3 workers, and reused 38 of its 173 type checks from an earlier interrupted run. Cloning was done in several goes and I did not time it as a whole. One repository no longer exists. Every step saves its answers, so a stopped run continues where it left off.
+On a busy 12-thread laptop with under 2 GB of free memory, `analyze` took 75 minutes in two runs with 3 workers, and reused 38 of its 173 type checks from an earlier interrupted run. Cloning was done in several goes and not timed as a whole. One repository no longer exists. Every step saves its answers, so a stopped run continues where it left off.
 
 ## How it works
 
@@ -53,7 +53,7 @@ On a busy 12-thread laptop with under 2 GB of free memory, `analyze` took 75 min
 5. Run the Pyright type checker on the target branch, on the pull request, on the merged code and, if something looks new, on the point where they split. Count an error only if the merged code has more of it than the two sides explain. An error already on either side does not count, and neither does one that moved with a renamed file.
 6. Compare the groups inside each repository, and in pairs of similar size and date.
 
-A result of zero could also mean the checker sees nothing. As a control, I renamed one imported function or class in the merged code of 30 repositories. The checker caught 29 of the 30.
+A result of zero could also mean the checker sees nothing. As a control, `control.py` renames one imported function or class in the merged code of 30 repositories. The checker caught 29 of the 30.
 
 The code of the studied projects is only read and type checked, never installed or run. `work/` holds copies of it, and `pytest.ini` keeps the test runner out of that folder.
 
@@ -61,7 +61,7 @@ The code of the studied projects is only read and type checked, never installed 
 
 - These pull requests had all been merged, often after passing tests. A break found and fixed before merging is not in the data. The result is about what slips through, not about how often agents cause trouble on the way.
 - A type checker finds missing names and wrong calls. It does not find code that runs and does the wrong thing. The control only covers missing names.
-- The type-checked merges are a sample: 173 of the 284 that could break, limited to keep the run near an hour. Only changed files are checked. On 51 merges I had also checked the unchanged files that import them, and that found nothing either.
+- The type-checked merges are a sample: 173 of the 284 that could break, limited to keep the run near an hour. Only changed files are checked. Early trial runs on 51 merges also covered unchanged files that import them and found nothing, but those runs are not in `results/`.
 - Third-party packages are not installed, so errors about their types are missed.
 - The merge commit could not be found for 206 of 1,866 pull requests.
 - Close matching on date and size leaves only 19 pairs, too few to say anything alone.
@@ -76,7 +76,7 @@ The code of the studied projects is only read and type checked, never installed 
 - Bowen Shen, Cihan Xiao, Na Meng, Fei He. [Automatic Detection and Resolution of Software Merge Conflicts: Are We There Yet?](https://arxiv.org/abs/2102.11307) Textual, compiling and dynamic conflicts in 15 open-source projects.
 - Galileu Santos de Jesus, Paulo Borba, Rodrigo Bonifácio, Matheus Barbosa de Oliveira. [Detecting Semantic Conflicts using Static Analysis](https://arxiv.org/abs/2310.04269). Behaviour changes that a type checker would not see.
 
-I read the abstracts of these papers, not the full texts. Four web searches on merge conflicts and agent pull requests did not turn up a comparison of clean-merge breaks between agents and humans. That is a short search, and one may exist.
+These notes are based on the abstracts, not the full texts. Four web searches on merge conflicts and agent pull requests did not turn up a comparison of clean-merge breaks between agents and humans. That is a short search, and one may exist.
 
 ## Next question
 
