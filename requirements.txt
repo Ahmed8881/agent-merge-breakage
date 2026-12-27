@@ -1,0 +1,5 @@
+matplotlib==3.9.4
+pandas==2.2.3
+pyarrow==18.1.0
+pyright[nodejs]==1.1.391
+pytest==8.3.4
