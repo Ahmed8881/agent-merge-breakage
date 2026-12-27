@@ -35,7 +35,7 @@ python report.py                # main table and figure from results/, a few sec
 To redo the study from the start:
 
 ```
-python study.py resolve         # clone 94 repositories without file contents, about 1 GB
+python study.py resolve         # clone 94 repositories; work/ grows to about 2 GB
 python study.py analyze         # redo the merges and type check the sample
 python control.py               # plant known breaks and see if they are caught, about 4 minutes
 python report.py
