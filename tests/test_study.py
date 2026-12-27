@@ -39,6 +39,11 @@ def two_sides(repo, base_files, head_files):
     return {"base": base, "head": head, "fork": fork, "result": base}
 
 
+def analyse(repo, row):
+    row = {**row, **study.merge_pr(repo, row)}
+    return {**row, **study.check_pr(repo, row)} if row["could_break"] else row
+
+
 def test_clean_merge_that_breaks_is_flagged(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(study, "WORK", tmp_path / "work")
     row = two_sides(
@@ -46,24 +51,23 @@ def test_clean_merge_that_breaks_is_flagged(repo, tmp_path, monkeypatch):
         {"lib.py": "def surface(w: int, h: int) -> int:\n    return w * h\n"},
         {"use.py": "from lib import area\n\nx = area(1, 2)\n"},
     )
-    result, new = study.analyze_pr(repo, row)
-    assert not result["conflict"]
-    assert result["checked"] and result["new_errors"] > 0
-    assert any("area" in message for _, _, message in new)
+    result = analyse(repo, row)
+    assert not result["conflict"] and result["new_errors"] > 0
+    assert any("area" in e["message"] for e in result["errors"])
 
 
 def test_changed_signature_is_a_hard_error(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(study, "WORK", tmp_path / "work")
     row = two_sides(repo, {"lib.py": "def area(w: int) -> int:\n    return w * w\n"},
                     {"use.py": "from lib import area\n\nx = area(1, 2)\n"})
-    result, _ = study.analyze_pr(repo, row)
+    result = analyse(repo, row)
     assert result["new_hard_errors"] == 1
 
 
 def test_overlapping_edits_are_a_textual_conflict(repo):
     row = two_sides(repo, {"use.py": "x = 2\n"}, {"use.py": "x = 3\n"})
-    result, _ = study.analyze_pr(repo, row)
-    assert result["conflict"] and not result["checked"]
+    result = analyse(repo, row)
+    assert result["conflict"] and not result["could_break"]
 
 
 def test_errors_explained_by_the_two_sides_are_not_new():
@@ -118,6 +122,14 @@ def test_within_repo_difference_ignores_differences_between_repos():
 def test_targets_are_files_that_see_changes_from_both_sides():
     sources = {"pkg/a.py": {b""}, "pkg/b.py": {b"from .a import f\n"}, "lib.py": {b""},
                "both.py": {b"import lib\nfrom pkg.b import f\n"}, "one.py": {b"import lib\n"}}
-    # both.py reaches pkg/a.py through pkg/b.py; nothing else sees both changes.
-    assert typecheck.pick_targets({"pkg/a.py"}, {"lib.py"}, sources) == (["both.py"], False)
-    assert typecheck.pick_targets({"pkg/a.py"}, {"pkg/b.py"}, sources) == (["pkg/b.py", "both.py"], False)
+    # both.py reaches pkg/a.py through pkg/b.py; one.py only ever sees lib.py.
+    assert typecheck.pick_targets({"pkg/a.py", "both.py"}, {"lib.py", "one.py"}, sources) == (["both.py"], False)
+    assert typecheck.pick_targets({"pkg/a.py"}, {"lib.py"}, sources) == ([], False)
+
+
+def test_type_check_sample_is_capped_per_group_and_repeatable():
+    rows = [{"repo": "o/r", "number": n, "group": g, "could_break": n != 1}
+            for n, g in enumerate(["agent"] * 6 + ["human"] * 2)]
+    picked = study.pick_checks(rows, 3)
+    assert len(picked) == 5 and {6, 7} <= picked and 1 not in picked
+    assert picked == study.pick_checks(rows, 3)

@@ -8,6 +8,7 @@
 import argparse
 import csv
 import json
+import random
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import typecheck
 
 REVISION = "7bb7ab5edb9c"  # last AIDev revision that ships the human PR table
 DATA, WORK, RESULTS = Path("data"), Path("work"), Path("results")
+CAP = 3  # type checks per repo and group, set from the pilot so a full run takes about an hour
 SHALLOW_SINCE = "2024-09-01"  # a few months before the oldest PR in the data
 
 csv.field_size_limit(10**7)
@@ -85,7 +87,7 @@ def clone(repo, path):
         remove(path)
         try:
             gitops.git(path.parent, "clone", "--quiet", "--filter=blob:none", "--no-checkout",
-                       *history, f"https://github.com/{repo}.git", path.name, timeout=600)
+                       *history, f"https://github.com/{repo}.git", path.name, timeout=1200)
             return
         except (RuntimeError, subprocess.TimeoutExpired):
             if history:
@@ -149,55 +151,69 @@ def resolve(workers):
     (RESULTS / "repo_failures.json").write_text(json.dumps(failures, indent=1))
 
 
-def analyze_pr(path, row):
-    """Merge one PR onto the pre-merge base and count errors new to the merged tree."""
+def merge_pr(path, row):
+    """Merge one PR onto the target branch as it was, and say whether the result could be broken."""
     base, head, fork = row["base"], row["head"], row["fork"]
-    tree, conflicted = gitops.merge_tree(path, base, head)
-    result = {
-        "stale": fork != base, "conflict": conflicted, "checked": False,
-        "new_errors": 0, "new_hard_errors": 0, "targets": 0, "truncated": False,
-        "matches_actual": not conflicted and tree == gitops.out(path, "rev-parse", f"{row['result']}^{{tree}}"),
-    }
-    ours = gitops.changed_python(path, fork, head)
-    theirs = gitops.changed_python(path, fork, base)
+    tree, conflict = gitops.merge_tree(path, base, head)
     # If only one side touched Python, the merged Python files equal that side's files,
     # so the merge cannot add a Python error and there is nothing to check.
-    if conflicted or not (ours and theirs):
-        return result, {}
-    new, info = typecheck.check_merge(
-        path, {"base": base, "head": head, "merged": tree, "fork": fork}, ours, theirs, WORK)
-    result.update(checked=True, new_errors=sum(new.values()),
-                  new_hard_errors=sum(n for (_, rule, _), n in new.items() if rule in typecheck.HARD_RULES),
-                  pr_lines=gitops.python_lines(path, fork, head),
-                  base_lines=gitops.python_lines(path, fork, base), **info)
-    return result, new
+    could_break = not conflict and bool(gitops.changed_python(path, fork, head)
+                                        and gitops.changed_python(path, fork, base))
+    result = {"tree": tree, "stale": fork != base, "conflict": conflict, "could_break": could_break,
+              "matches_actual": not conflict and tree == gitops.out(path, "rev-parse", f"{row['result']}^{{tree}}")}
+    if could_break:
+        result.update(pr_lines=gitops.python_lines(path, fork, head),
+                      base_lines=gitops.python_lines(path, fork, base))
+    return result
 
 
-def analyze_one(row):
-    """Analyse one PR, or return the saved answer from an earlier run."""
-    saved = WORK / "a" / f"{row['repo'].replace('/', '__')}__{row['number']}.json"
+def check_pr(path, row):
+    """Type check one merge from merge_pr and count the errors only the merged code has."""
+    trees = {"base": row["base"], "head": row["head"], "merged": row["tree"], "fork": row["fork"]}
+    ours = gitops.changed_python(path, row["fork"], row["head"])
+    theirs = gitops.changed_python(path, row["fork"], row["base"])
+    new, info = typecheck.check_merge(path, trees, ours, theirs, WORK)
+    return {"checked": True, "new_errors": sum(new.values()),
+            "new_hard_errors": sum(n for (_, rule, _), n in new.items() if rule in typecheck.HARD_RULES),
+            **info,
+            "errors": [{"file": f, "rule": r, "message": m, "count": n} for (f, r, m), n in sorted(new.items())]}
+
+
+def saved_step(step, row):
+    """Run a step on one PR, or return its saved answer. Failures are recorded and retried next run."""
+    saved = WORK / step.__name__ / f"{row['repo'].replace('/', '__')}__{row['number']}.json"
     if saved.exists():
-        return json.loads(saved.read_text(encoding="utf-8"))
+        return {**row, **json.loads(saved.read_text(encoding="utf-8"))}
     start = time.time()
-    key = {k: row[k] for k in ("repo", "number", "agent", "merged_at", "py_changed", "base", "head", "fork", "result")}
-    key["group"] = "human" if row["agent"] == "Human" else "agent"
     try:
-        result, new = analyze_pr(repo_dir(row["repo"]), row)
-        key.update(status="ok", **result)
+        result = step(repo_dir(row["repo"]), row)
     except Exception as error:
-        new = {}
-        key.update(status="error", error=str(error)[-300:].replace("\n", " "))
-    key["seconds"] = round(time.time() - start, 1)
-    key["errors"] = [{"file": f, "rule": r, "message": m, "count": n} for (f, r, m), n in sorted(new.items())]
-    if key["status"] == "ok":  # errors are retried on the next run
-        saved.parent.mkdir(parents=True, exist_ok=True)
-        saved.write_text(json.dumps(key), encoding="utf-8")
-    return key
+        return {**row, "status": f"{step.__name__} failed", "failure": str(error)[-300:].replace("\n", " ")}
+    result["seconds"] = round(time.time() - start, 1)
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(json.dumps(result), encoding="utf-8")
+    return {**row, **result}
 
 
-def analyze(workers, limit_repos):
+def pick_checks(rows, cap):
+    """Random sample of merges to type check: at most `cap` agent and `cap` human ones in this repo."""
+    picked = set()
+    for group in ("agent", "human"):
+        numbers = sorted(r["number"] for r in rows if r.get("could_break") and r["group"] == group)
+        picked.update(random.Random(f"{rows[0]['repo']} {group}").sample(numbers, min(cap, len(numbers))))
+    return picked
+
+
+def analyze_repo(rows, cap):
+    rows = [saved_step(merge_pr, r) for r in rows]
+    picked = pick_checks(rows, cap)
+    return [saved_step(check_pr, r) if r["number"] in picked else r for r in rows]
+
+
+def analyze(workers, cap, limit_repos):
     resolved = pd.read_csv(RESULTS / "resolved.csv")
-    ok = resolved[resolved.status == "ok"]
+    ok = resolved[resolved.status == "ok"].assign(
+        group=lambda d: d.agent.eq("Human").map({True: "human", False: "agent"}), checked=False)
     groups = {repo: rows.to_dict("records") for repo, rows in ok.groupby("repo")}
     if limit_repos:  # pilot: an evenly spaced sample of repos
         names = sorted(groups)
@@ -205,21 +221,20 @@ def analyze(workers, limit_repos):
     print(f"{sum(map(len, groups.values()))} PRs in {len(groups)} repos", flush=True)
     remove(WORK / "t")  # an interrupted run can leave a half-written checkout
     start, done = time.time(), []
-    with ThreadPoolExecutor(workers) as pool:  # one repo at a time per worker: they share a checkout
-        jobs = {pool.submit(lambda rows: [analyze_one(r) for r in rows], rows): repo
-                for repo, rows in groups.items()}
+    with ThreadPoolExecutor(workers) as pool:  # one worker per repo: its merges share a checkout
+        jobs = {pool.submit(analyze_repo, rows, cap): repo for repo, rows in groups.items()}
         for i, job in enumerate(as_completed(jobs), 1):
             rows = job.result()
             done += rows
-            print(f"[{i}/{len(groups)}] {jobs[job]} prs={len(rows)} checked={sum(r.get('checked', False) for r in rows)} "
+            print(f"[{i}/{len(groups)}] {jobs[job]} prs={len(rows)} checked={sum(r['checked'] for r in rows)} "
                   f"broken={sum(r.get('new_errors', 0) > 0 for r in rows)} "
                   f"failed={sum(r['status'] != 'ok' for r in rows)} {time.time() - start:.0f}s", flush=True)
     done.sort(key=lambda r: (r["repo"], r["number"]))
     suffix = "_pilot" if limit_repos else ""
-    pd.DataFrame(done).drop(columns="errors").to_csv(RESULTS / f"prs{suffix}.csv", index=False)
+    pd.DataFrame(done).drop(columns="errors", errors="ignore").to_csv(RESULTS / f"prs{suffix}.csv", index=False)
     with open(RESULTS / f"flags{suffix}.jsonl", "w", encoding="utf-8") as handle:
         for row in done:
-            if row["errors"]:
+            if row.get("errors"):
                 handle.write(json.dumps(row) + "\n")
     print(f"analyze took {time.time() - start:.0f}s")
 
@@ -229,12 +244,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", choices=["resolve", "analyze"])
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--cap", type=int, default=CAP, help="merges to type check per repo and group")
     parser.add_argument("--pilot", type=int, default=0, help="only this many repos")
     args = parser.parse_args()
     if args.step == "resolve":
         resolve(args.workers)
     else:
-        analyze(args.workers, args.pilot)
+        analyze(args.workers, args.cap, args.pilot)
 
 
 if __name__ == "__main__":
