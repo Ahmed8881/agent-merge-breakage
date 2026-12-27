@@ -95,11 +95,10 @@ def pct(x):
 def table(prs):
     clean, checked = prs[~prs.conflict], prs[prs.checked]
     measures = [
-        ("textual conflict, of all merges", prs, "conflict"),
-        ("could break (both sides changed Python), of clean merges", clean, "checked"),
-        ("new type-checker error, of clean merges that could break", checked, "broken"),
+        ("textual conflict, of all merges (GitHub had already merged them)", prs, "conflict"),
+        ("could break (both sides changed Python), of clean merges", clean, "could_break"),
+        ("new type-checker error, of type-checked clean merges", checked, "broken"),
         ("new missing-name or bad-call error, of the same merges", checked, "hard"),
-        ("new type-checker error, of all clean merges", clean, "broken"),
     ]
     lines = ["| measure | agent | human | difference | difference within repos |", "|---|---|---|---|---|"]
     for name, rows, column in measures:
@@ -111,10 +110,13 @@ def table(prs):
             cells.append(f"{k}/{n} = {pct(k / n)}% [{', '.join(map(pct, wilson(k, n)))}]")
         diff, low, high = difference(*counts)
         per_repo = repo_counts(rows, column)
-        low2, high2 = repo_bootstrap(per_repo)
-        shared = sum(1 for c in per_repo if c[1] and c[3])
-        lines.append(f"| {name} | {cells[0]} | {cells[1]} | {100 * diff:+.1f} [{100 * low:+.1f}, {100 * high:+.1f}] "
-                     f"| {100 * within_repo_difference(per_repo):+.1f} [{100 * low2:+.1f}, {100 * high2:+.1f}] ({shared} repos) |")
+        shared = [c for c in per_repo if c[1] and c[3]]
+        if any(c[0] + c[2] for c in shared):
+            low2, high2 = repo_bootstrap(per_repo)
+            within = f"{100 * within_repo_difference(per_repo):+.1f} [{100 * low2:+.1f}, {100 * high2:+.1f}] ({len(shared)} repos)"
+        else:  # a bootstrap of all zeros would claim a certainty that is not there
+            within = f"no events in {len(shared)} shared repos"
+        lines.append(f"| {name} | {cells[0]} | {cells[1]} | {100 * diff:+.1f} [{100 * low:+.1f}, {100 * high:+.1f}] | {within} |")
     return "\n".join(lines)
 
 
@@ -129,10 +131,11 @@ def funnel(prs, resolved):
         ("merged PRs in Python repos that have both kinds", start),
         ("repo could be cloned", resolved),
         ("merge commit found", resolved[resolved.status == "ok"]),
-        ("merge redone without a tool failure", prs),
+        ("merge redone", prs),
         ("no textual conflict", prs[~prs.conflict]),
         ("target branch had moved since the PR forked", prs[~prs.conflict & prs.stale]),
-        ("both sides changed Python, so type checked", prs[prs.checked]),
+        ("both sides changed Python, so the merge could break", prs[prs.could_break]),
+        ("drawn for type checking (capped per repo and group)", prs[prs.checked]),
     ]
     lines = ["| step | agent PRs | human PRs | repos |", "|---|---|---|---|"]
     for name, rows in steps:
@@ -165,21 +168,20 @@ def balance(checked):
 
 
 def figure(prs):
-    panels = [(prs, "conflict"), (prs[prs.checked], "broken"), (prs[prs.checked], "hard")]
-    fig, ax = plt.subplots(figsize=(7.5, 3.4))
+    panels = [(prs, "could_break"), (prs[prs.checked], "broken")]
+    fig, ax = plt.subplots(figsize=(7.5, 2.8))
     for offset, group, colour in ((-0.13, "agent", "#c2571a"), (0.13, "human", "#2b6ca3")):
         for y, (rows, column) in enumerate(panels):
             values = rows[rows.group == group][column]
             k, n = int(values.sum()), len(values)
             low, high = wilson(k, n)
             ax.plot([100 * low, 100 * high], [y + offset] * 2, color=colour, lw=2)
-            ax.plot(100 * k / n, y + offset, "o", color=colour, label=f"{group} PRs" if y == 0 else None)
-            ax.text(100 * high + 0.4, y + offset, f"{k} of {n}", va="center", fontsize=9, color="#333333")
-    labels = ["Textual conflict\n(all merges)", "New type-checker error\n(clean merges that could break)",
-              "Missing name or bad call\n(same merges)"]
-    ax.set_yticks(range(3), labels)
-    ax.invert_yaxis()
-    ax.set_xlim(left=0, right=ax.get_xlim()[1] * 1.12)
+            ax.plot(100 * k / n, y + offset, "o", color=colour, clip_on=False, label=f"{group} PRs" if y == 0 else None)
+            ax.text(100 * high + 0.5, y + offset, f"{k} of {n}", va="center", fontsize=9, color="#333333")
+    ax.set_yticks(range(2), ["Merge could break: both sides\nchanged Python (all merges)",
+                             "Merge did break: new type-checker\nerror (type-checked sample)"])
+    ax.set_ylim(1.5, -0.5)
+    ax.set_xlim(0, 30)
     ax.set_xlabel("Percent of merges, with 95% interval")
     ax.spines[["top", "right"]].set_visible(False)
     ax.legend(frameon=False, loc="lower right")
@@ -189,9 +191,10 @@ def figure(prs):
 
 def main():
     prs = pd.read_csv(RESULTS / "prs.csv")
-    failed = prs[prs.status != "ok"]
-    prs = prs[prs.status == "ok"].copy()
-    for column in ("conflict", "checked", "stale", "matches_actual", "truncated"):
+    control = pd.read_csv(RESULTS / "control.csv")
+    merge_failed, check_failed = (int((prs.status == f"{s} failed").sum()) for s in ("merge_pr", "check_pr"))
+    prs = prs[prs.status != "merge_pr failed"].copy()
+    for column in ("conflict", "could_break", "checked", "stale", "matches_actual", "truncated"):
         prs[column] = prs[column].astype(str) == "True"
     prs["broken"] = prs.new_errors > 0
     prs["hard"] = prs.new_hard_errors > 0
@@ -199,9 +202,11 @@ def main():
     text = "\n\n".join([
         "Percent, with 95% intervals. Differences are agent minus human, in percentage points.",
         table(prs), pair_text(checked), balance(checked), funnel(prs, pd.read_csv(RESULTS / "resolved.csv")),
+        f"Control (control.py): the checker saw {int(control.seen.sum())} of {len(control)} breaks planted in merged code.",
         f"Redone clean merges identical to the commit GitHub recorded: {int(clean.matches_actual.sum())}/{len(clean)}. "
         f"Type-checked merges with a cut-off file list: {int(checked.truncated.sum())}. "
-        f"Merges that failed in a tool: {len(failed)}.",
+        f"Tool failures: {merge_failed} in merging, {check_failed} in type checking. "
+        f"Type-checked merges where no changed file saw both sides: {int((checked.targets == 0).sum())}/{len(checked)}.",
     ]) + "\n"
     print(text)
     (RESULTS / "table.md").write_text(text, encoding="utf-8")
